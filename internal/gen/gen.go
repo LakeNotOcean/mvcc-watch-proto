@@ -1,7 +1,7 @@
 // Server-side генерация данных таблицы bench для прототипа №1.
 //
 // Схема: bench(id bigint PRIMARY KEY, payload text NOT NULL);
-// payload примерно 92 B с помощью команды repeat(md5(random()::text), 6).
+// payload примерно 192 B с помощью команды repeat(md5(random()::text), 6).
 // Детерминизм: последовательный план закреплён в сессии
 // (max_parallel_workers_per_gather = 0), setseed(Seed) и фиксированный
 // порядок батчей; побайтовая воспроизводимость payload гарантирована
@@ -52,7 +52,7 @@ func Reset(ctx context.Context, conn *pgx.Conn, table string) error {
 
 // Generate наполняет таблицу строками id = 1..cfg.Rows батчами по cfg.Batch,
 // отключив параллелизм в сессии и засев ГСЧ через setseed(cfg.Seed);
-// в конце выполняет ANALYZE. Возвращает длительность вставок (без ANALYZE).
+// в конце выполняется ANALYZE. Возвращает длительность вставок (без ANALYZE).
 //
 // Пример:
 //
@@ -82,8 +82,12 @@ FROM generate_series($1::bigint, $2::bigint) AS g`, tbl)
 	start := time.Now()
 	for lo := int64(1); lo <= cfg.Rows; lo += cfg.Batch {
 		hi := min(lo+cfg.Batch-1, cfg.Rows)
-		if _, err := conn.Exec(ctx, insert, lo, hi); err != nil {
+		tag, err := conn.Exec(ctx, insert, lo, hi)
+		if err != nil {
 			return 0, fmt.Errorf("insert batch [%d..%d]: %w", lo, hi, err)
+		}
+		if got := tag.RowsAffected(); got != hi-lo+1 {
+			return 0, fmt.Errorf("batch [%d..%d]: inserted %d rows, want %d", lo, hi, got, hi-lo+1)
 		}
 		if cfg.Progress != nil {
 			fmt.Fprintf(cfg.Progress, "сгенерировано %d / %d строк\n", hi, cfg.Rows)

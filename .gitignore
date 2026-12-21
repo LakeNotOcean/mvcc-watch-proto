@@ -1,2 +1,10 @@
 .env
 /proto1
+.opencode/
+.git-private/
+AGENTS.md
+PLAN.md
+HISTORY.md
+results/
+lab/
+thesis/
