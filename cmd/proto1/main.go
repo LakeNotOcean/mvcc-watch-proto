@@ -217,6 +217,7 @@ func runDiff(ctx context.Context, args []string) error {
 		dsn      = fs.String("dsn", "", dsnHelp)
 		table    = fs.String("table", gen.Default().Table, "имя таблицы")
 		mode     = fs.String("mode", "l2", "режим: l1 или l2")
+		classify = fs.String("classify", pass.ClassifySort, "классификация L1: sort (sort-merge) или binary (бинарный поиск, совместимость)")
 		snapPath = fs.String("snap", "t1.json", "файл снимка T1")
 		rowsPath = fs.String("rows", "t1.rows.bin", "файл построчных хэшей T1")
 	)
@@ -250,7 +251,7 @@ func runDiff(ctx context.Context, args []string) error {
 		if snap.W1 == "" {
 			return fmt.Errorf("snapshot %s has no w1", *snapPath)
 		}
-		res, err := pass.L1(ctx, conn, *table, snap.W1, t1rows)
+		res, err := pass.L1(ctx, conn, *table, snap.W1, t1rows, *classify)
 		if err != nil {
 			return err
 		}

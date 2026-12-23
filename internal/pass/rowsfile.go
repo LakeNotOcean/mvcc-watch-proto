@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 
 	"mvccwatch/internal/merkle"
@@ -171,4 +172,98 @@ func (r *RowFile) Close() error {
 		return fmt.Errorf("close row file: %w", err)
 	}
 	return nil
+}
+
+const (
+	cursorChunkRows  = 4096 // строк в одном буферизованном чтении (96 KiB)
+	cursorMaxSeqFill = 64   // подряд заполнений без результата → бинарный прыжок
+)
+
+// RowCursor: однонаправленный курсор по RowFile для sort-merge обхода:
+// последовательные буферизованные чтения; при большом разрыве между
+// запросами — прыжок бинарным поиском (lowerBound). SeekID вызывается
+// по неубывающим id; повторный Seek того же id допустим.
+// Экономия против Lookup: ~21 случайный pread на id → амортизированное
+// последовательное чтение (плотные наборы id) с худшим случаем не хуже
+// бинарного (разреженные наборы).
+type RowCursor struct {
+	rf     *RowFile
+	buf    []byte
+	base   int64 // файловый индекс первой строки buf
+	n      int64 // валидных строк в buf
+	pos    int64 // файловый индекс следующей непроверенной строки
+	lastID int64 // id последней просмотренной строки (страж монотонности)
+}
+
+// Cursor создаёт курсор с начала файла.
+func (r *RowFile) Cursor() *RowCursor {
+	return &RowCursor{
+		rf:     r,
+		buf:    make([]byte, cursorChunkRows*rowEntrySize),
+		base:   -1,
+		lastID: math.MinInt64,
+	}
+}
+
+func (c *RowCursor) fill(i int64) error {
+	if i >= c.rf.n {
+		c.base, c.n = i, 0
+		return nil
+	}
+	n := int64(cursorChunkRows)
+	if c.rf.n-i < n {
+		n = c.rf.n - i
+	}
+	if _, err := c.rf.f.ReadAt(c.buf[:n*rowEntrySize], i*rowEntrySize); err != nil {
+		return fmt.Errorf("cursor read at %d: %w", i, err)
+	}
+	c.base, c.n = i, n
+	return nil
+}
+
+func (c *RowCursor) idAt(k int64) int64 {
+	off := k * rowEntrySize
+	return int64(binary.BigEndian.Uint64(c.buf[off : off+8]))
+}
+
+// SeekID продвигается вперёд до id; возвращает, найдена ли строка с таким id.
+// Контракт: вызовы по неубывающим id (нарушение — ошибка); повторный Seek
+// того же id допустим. lastID фиксирует последний запрошенный id.
+func (c *RowCursor) SeekID(id int64) (bool, error) {
+	if id < c.lastID {
+		return false, fmt.Errorf("row cursor: backward seek %d after %d", id, c.lastID)
+	}
+	fills := 0
+	for {
+		if c.pos >= c.rf.n {
+			c.lastID = id
+			return false, nil
+		}
+		if c.pos < c.base || c.pos >= c.base+c.n {
+			fills++
+			if fills > cursorMaxSeqFill {
+				i, err := c.rf.lowerBound(id)
+				if err != nil {
+					return false, err
+				}
+				if i < c.pos { // защитный clamp на невалидном файле
+					i = c.pos
+				}
+				c.pos = i
+				fills = 0
+			}
+			if err := c.fill(c.pos); err != nil {
+				return false, err
+			}
+		}
+		for k := c.pos - c.base; k < c.n; k++ {
+			rid := c.idAt(k)
+			if rid >= id {
+				c.pos = c.base + k
+				c.lastID = id
+				return rid == id, nil
+			}
+		}
+		c.pos = c.base + c.n
+	}
 }
